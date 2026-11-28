@@ -6,7 +6,7 @@ services:
   - type: web
     name: ai-course
     runtime: python
-    plan: starter
+    plan: free
     region: singapore
     branch: main
     buildCommand: "python -V"
