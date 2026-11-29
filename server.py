@@ -1142,6 +1142,18 @@ EDGE_VOICES = [
 ]
 EDGE_IDS = set(v[0] for v in EDGE_VOICES)
 
+# 智谱自带的系统音色（没有 edge-tts 时用它兜底，需账户有语音资源包）
+ZHIPU_VOICES = [
+    ("tongtong", "彤彤 · 女声（默认）"),
+    ("chuichui", "锤锤 · 女声（活泼）"),
+    ("xiaochen", "小陈 · 女声（成熟）"),
+    ("jam", "Jam · 男声（英式）"),
+    ("kazi", "Kazi · 女声（清亮）"),
+    ("douji", "豆几 · 女声（童声）"),
+    ("luodo", "洛多 · 男声（浑厚）"),
+]
+ZHIPU_IDS = set(v[0] for v in ZHIPU_VOICES)
+
 
 def edge_speech(text, voice=None, rate=0, pitch=0):
     """用 edge-tts 合成 mp3（bytes）。rate/pitch 是百分比/Hz 的整数增量。"""
@@ -1830,14 +1842,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/voice/status":
             v = load_voice()
             cfg = load_ai_config()
+            # 云上没有装 edge-tts 时退到智谱音色：下拉要给智谱的系统音色，不能继续给 edge 的 id，
+            # 否则 /api/tts 传过去会报「音色不存在」（智谱错误码 1214），整段点评就没声了。
+            if EDGE_OK:
+                eng = "edge"
+                vlist = [{"id": a, "name": b} for a, b in EDGE_VOICES]
+                vdef = EDGE_DEFAULT
+            elif cfg:
+                eng = "zhipu"
+                vlist = [{"id": a, "name": b} for a, b in ZHIPU_VOICES]
+                vdef = v.get("voice") or VOICE_SYSTEM
+            else:
+                eng = ""
+                vlist = []
+                vdef = ""
             return self._json({"ok": True,
                                "ready": bool(EDGE_OK or cfg),
-                               "engine": "edge" if EDGE_OK else ("zhipu" if cfg else ""),
+                               "engine": eng,
                                "clone": v.get("voice") or "",
                                "name": v.get("name") or "",
                                "system": VOICE_SYSTEM,
-                               "default": EDGE_DEFAULT,
-                               "voices": [{"id": a, "name": b} for a, b in EDGE_VOICES]})
+                               "default": vdef,
+                               "voices": vlist})
         if path in ("/", "/index.html"):
             return self._serve_file("index.html")
         if path == "/favicon.ico":
@@ -2536,6 +2562,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "msg": "语音合成失败：" + str(e)[:160]}, 502)
                 return self._send(200, audio, "audio/mpeg")
             voice = str(body.get("voice") or "").strip()[:80] or (load_voice().get("voice") or "")
+            if voice not in ZHIPU_IDS:
+                # 前端可能还带着 edge 的音色 id（例如部署前存进 localStorage 的配置），
+                # 智谱不认识就会回 1214「音色不存在」，这里统一换成可用的系统音色。
+                voice = load_voice().get("voice") or VOICE_SYSTEM
             try:
                 audio = cached_speech(cfg, text, voice)
             except urllib.error.HTTPError as e:

@@ -1,4 +1,5 @@
 # 本系统核心只用 Python 标准库（http.server + sqlite3 + urllib），没有第三方依赖也能跑。
-# 下面这个是「可选」依赖：装了它，AI 点评/讲解的语音会走微软神经音色（更像真人）；
-# 不装则自动退回本机语音（浏览器自带的系统音色）。
+# edge-tts 提供微软的免费神经音色（晓晓/云希…），云端部署时请务必安装：
+#   Render 会执行 pip install -r requirements.txt，装好后 /api/voice/status 的 engine 为 edge。
+# 如果没有装（或安装失败），服务会退回智谱语音接口，需要账户有语音资源包，否则点评没有声音。
 edge-tts>=7.0.0
