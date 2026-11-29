@@ -6,7 +6,7 @@ services:
   - type: web
     name: ai-course
     runtime: python
-    plan: starter
+    plan: free
     region: singapore
     branch: main
     buildCommand: "python -V"
@@ -20,7 +20,3 @@ services:
         value: 3.12.6
       - key: PYTHONUTF8
         value: "1"
-    disk:
-      name: ai-course-data
-      mountPath: /var/data
-      sizeGB: 1
