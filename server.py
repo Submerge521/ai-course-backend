@@ -1126,9 +1126,12 @@ VOICE_SYSTEM = "tongtong"                            # 智谱的默认系统音�
 try:
     import edge_tts as _edge_tts
     EDGE_OK = True
-except Exception:
+    EDGE_ERR = ""
+except Exception as _edge_exc:
     _edge_tts = None
     EDGE_OK = False
+    # 保留失败原因，云端部署时可直接在 /api/voice/status 里看到，省得翻日志
+    EDGE_ERR = "%s: %s" % (type(_edge_exc).__name__, str(_edge_exc)[:200])
 
 EDGE_DEFAULT = "zh-CN-XiaoxiaoNeural"
 EDGE_VOICES = [
@@ -1863,7 +1866,9 @@ class Handler(BaseHTTPRequestHandler):
                                "name": v.get("name") or "",
                                "system": VOICE_SYSTEM,
                                "default": vdef,
-                               "voices": vlist})
+                               "voices": vlist,
+                               "edgeErr": EDGE_ERR,
+                               "py": sys.version.split()[0]})
         if path in ("/", "/index.html"):
             return self._serve_file("index.html")
         if path == "/favicon.ico":

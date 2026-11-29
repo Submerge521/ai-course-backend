@@ -1,26 +1,28 @@
 # Render Blueprint：一键部署「人工智能导论」教学系统
+#
 # 说明：
-#   - 免费档（plan: free）会自动休眠、且文件系统是临时的，重启即丢 data.db，只适合演示；
-#   - 课堂使用请保持 plan: starter + 1GB 持久磁盘（数据落在 /var/data）。
+#   1) buildCommand 必须真的装依赖，否则语音只能用智谱（要付费资源包），点评会没声音；
+#   2) plan: free 会自动休眠、文件系统临时，重启即丢新数据 —— 只适合演示；
+#      课堂长期用请改 plan: starter 并恢复下面的 disk + DATA_DIR（数据落 /var/data）。
 services:
   - type: web
     name: ai-course
     runtime: python
-    plan: starter
+    plan: free
     region: singapore
     branch: main
-    buildCommand: "python -V"
+    buildCommand: "pip install --upgrade pip && pip install -r requirements.txt"
     startCommand: "python server.py"
     healthCheckPath: /healthz
     autoDeploy: true
     envVars:
-      - key: DATA_DIR
-        value: /var/data
       - key: PYTHON_VERSION
         value: 3.12.6
       - key: PYTHONUTF8
         value: "1"
-    disk:
-      name: ai-course-data
-      mountPath: /var/data
-      sizeGB: 1
+    # 付费档（starter 及以上）才支持持久磁盘：取消下面四行注释、并把 plan 改成 starter
+    # disk:
+    #   name: ai-course-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
+    # envVars 里再加一条：DATA_DIR=/var/data
