@@ -217,6 +217,8 @@ def student_scoped(state, sid, cur=None):
             item["submittedAt"] = old.get("submittedAt") or now_ms
             if old.get("ai"):
                 item["ai"] = old["ai"]
+            if old.get("aiReview"):
+                item["aiReview"] = old["aiReview"]
         else:
             # 新建或改了组名/任务/成员 → 一律回到待审批；学生不能自带审批结论
             item["status"] = "pending"
@@ -256,7 +258,8 @@ def roster_view(db):
         "students": students,
         "checkinState": {"active": bool(st.get("active")),
                          "startAt": int(st.get("startAt") or 0),
-                         "lateAfterMin": int(st.get("lateAfterMin") or 5)},
+                         "lateAfterMin": int(st.get("lateAfterMin") or 5),
+                         "qrSec": max(10, min(300, int(st.get("qrSec") or 30)))},
         "meta": {"updatedAt": int(meta.get("updatedAt") or 0),
                  "classCode": str(meta.get("classCode") or "")},
     }
@@ -314,6 +317,11 @@ def student_view(db, sid):
     mine = recs.get(sid)
     out["checkinRecords"] = {sid: mine} if mine else {}
     out["checkinStats"] = {"total": len(out["students"]), "signed": len(recs)}
+
+    # 教师公告：全班可见（置顶在前，其余按时间倒序）
+    notices = [n for n in (db.get("notices") or []) if isinstance(n, dict)]
+    notices.sort(key=lambda x: (0 if x.get("pinned") else 1, -int(x.get("time") or 0)))
+    out["notices"] = notices[:100]
     return out
 
 
@@ -576,6 +584,11 @@ UPLOAD_KINDS = {
     "application/msword": (".doc", "doc", 20),
     "application/vnd.ms-powerpoint": (".ppt", "ppt", 30),
     "application/vnd.ms-excel": (".xls", "xls", 20),
+    # 视频作品（学生录屏/演示视频），配上截图与说明文档一起提交
+    "video/mp4": (".mp4", "video", 60),
+    "video/webm": (".webm", "video", 60),
+    "video/quicktime": (".mov", "video", 60),
+    "video/x-msvideo": (".avi", "video", 60),
 }
 # 扩展名兜底表（用于 mime 缺失/为 octet-stream 时）
 EXT_KINDS = {
@@ -585,6 +598,8 @@ EXT_KINDS = {
     "doc": (".doc", "doc", 20), "docx": (".docx", "docx", 20),
     "ppt": (".ppt", "ppt", 30), "pptx": (".pptx", "pptx", 30),
     "xls": (".xls", "xls", 20), "xlsx": (".xlsx", "xlsx", 20),
+    "mp4": (".mp4", "video", 60), "webm": (".webm", "video", 60),
+    "mov": (".mov", "video", 60), "avi": (".avi", "video", 60),
 }
 
 
@@ -687,6 +702,7 @@ def load_tunnel_url():
 
 # ---------- AI 答疑：接入真实大模型（OpenAI 兼容接口，密钥只存本机） ----------
 AI_CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_config.json")
+AI_CONFIG_FILE_DATA = os.path.join(DATA_DIR, "ai_config.json") if DATA_DIR else AI_CONFIG_FILE
 
 DEFAULT_AI_SYSTEM = (
     "你是「人工智能导论」课程的 AI 助教，面向本科一年级学生。"
@@ -698,18 +714,41 @@ DEFAULT_AI_SYSTEM = (
 
 
 def load_ai_config():
-    """读取 ai_config.json（baseUrl/apiKey/model）。缺失、未启用或字段不全时返回 None。"""
-    try:
-        with open(AI_CONFIG_FILE, encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
-        return None
+    """读取 AI 配置：优先环境变量（云端部署用），其次 ai_config.json（本机用）。
+
+    环境变量：AI_API_KEY / ZHIPU_API_KEY / GLM_API_KEY（任一即可）、
+              AI_BASE_URL（可选）、AI_MODEL（可选）。
+    缺失、未启用或字段不全时返回 None。
+    """
+    cfg = {}
+    for path in (AI_CONFIG_FILE_DATA, AI_CONFIG_FILE):
+        try:
+            with open(path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and loaded:
+                cfg = dict(loaded)
+                break
+        except Exception:
+            continue
+
+    env_key = (os.environ.get("AI_API_KEY") or os.environ.get("ZHIPU_API_KEY")
+               or os.environ.get("GLM_API_KEY") or "").strip()
+    env_base = (os.environ.get("AI_BASE_URL") or "").strip().rstrip("/")
+    env_model = (os.environ.get("AI_MODEL") or "").strip()
+    if env_key:
+        cfg["apiKey"] = env_key
+        cfg["enabled"] = True
+    if env_base:
+        cfg["baseUrl"] = env_base
+    if env_model:
+        cfg["model"] = env_model
+
     if not isinstance(cfg, dict) or cfg.get("enabled") is False:
         return None
     key = str(cfg.get("apiKey") or "").strip()
-    base = str(cfg.get("baseUrl") or "").strip().rstrip("/")
-    model = str(cfg.get("model") or "").strip()
-    if not (key and base and model) or "在这里填入" in key:
+    base = str(cfg.get("baseUrl") or "").strip().rstrip("/") or "https://open.bigmodel.cn/api/paas/v4"
+    model = str(cfg.get("model") or "").strip() or "glm-4-flash"
+    if not key or "在这里填入" in key:
         return None
     try:
         temp = float(cfg.get("temperature") or 0.7)
@@ -955,6 +994,46 @@ def _expand_review(cfg, module, question, text, obj, rlen="short"):
     if len(got) < 150 or len(got) <= len(draft) + 40:
         return draft
     return got[:3000]
+
+
+OPC_SYSTEM = (
+    "你是《人工智能导论》课程 OPC（一人一岗·项目制协作）路演的评审助教。"
+    "用户会给你一个小组的名称、任务描述、成员分工、当前阶段与完成度，可能还附一份规则化初评。"
+    "请写一段 220–320 字的中文总结性点评，像评委在路演现场当面说话："
+    "先用一句话给出整体判断（这个项目能不能落地、完成度在同龄人里处于什么位置），"
+    "再指出这个选题真正的价值点，然后点出最大的一个风险（分工、闭环、伦理、可行性里最要命的那个），"
+    "最后给出一件“下周就能做”的具体动作。"
+    "要求：连贯段落，不分点、不加小标题、不复述原文、不说客套话，"
+    "不要出现“亮点/不足/建议/首先其次最后”这类词，也不要编造没给出的数据。"
+    "只输出 JSON：{\"review\":\"……\"}"
+)
+
+
+def _opc_prompt(g, local=None):
+    """把小组档案 + 规则初评压成给模型看的简报"""
+    prog = g.get("progress") or {}
+    members = g.get("members") or []
+    mem = "；".join(
+        "%s（%s）" % (str(m.get("name") or ""), str(m.get("role") or "未分工"))
+        for m in members
+    ) or "未填写成员"
+    lines = [
+        "小组名称：%s" % str(g.get("name") or ""),
+        "任务描述：%s" % str(g.get("task") or "（空）"),
+        "成员分工：%s" % mem,
+        "当前阶段：%s，完成度 %s%%" % (str(prog.get("stage") or "未启动"), _to_int(prog.get("percent"), 0, 100)),
+    ]
+    if prog.get("note"):
+        lines.append("阶段说明：%s" % str(prog.get("note"))[:600])
+    local = local or {}
+    for key, label in (("praise", "规则初评·做得好的地方"),
+                       ("criticism", "规则初评·存在的问题"),
+                       ("advice", "规则初评·改进建议")):
+        vals = local.get(key) or []
+        if isinstance(vals, list) and vals:
+            lines.append("%s：%s" % (label, "；".join(str(v)[:140] for v in vals[:4])))
+    lines.append("请据此写那段总结性点评。")
+    return "\n".join(lines)
 
 
 def _listen_worker(job_id, sid, module, question, text, seconds, rlen="short"):
@@ -1263,7 +1342,8 @@ def validate_ck_token(token, st):
     qr_sec = max(10, min(300, qr_sec))
     now_ms = int(time.time() * 1000)
     bucket_now = max(0, (now_ms - st_start) // (qr_sec * 1000))
-    if bucket not in (bucket_now, bucket_now - 1):
+    # 允许客户端时钟略有偏差：当前、前 2 个、后 1 个 bucket 都算有效
+    if bucket not in (bucket_now, bucket_now - 1, bucket_now - 2, bucket_now + 1):
         return False, "二维码已过期，请扫老师屏幕上的最新签到码"
     return True, ""
 
@@ -1297,7 +1377,12 @@ def merge_db(cur, inc):
                     if v not in (None, "") or k not in m:
                         m[k] = v
                 smap[sid] = m
-    out["students"] = list(smap.values())
+    removed = set()
+    for src in (cur.get("meta") or {}, inc.get("meta") or {}):
+        for sid in (src.get("removedStudents") or []):
+            removed.add(str(sid))
+
+    out["students"] = [s for s in smap.values() if str(s.get("sid")) not in removed]
 
     pmap = {str(sid): dict(rec) for sid, rec in (cur.get("progress") or {}).items()}
     for sid, rec in (inc.get("progress") or {}).items():
@@ -1309,7 +1394,7 @@ def merge_db(cur, inc):
             om = pmap[sid].get(mid)
             if not om or int((m or {}).get("lastActive") or 0) >= int(om.get("lastActive") or 0):
                 pmap[sid][mid] = m
-    out["progress"] = pmap
+    out["progress"] = {sid: rec for sid, rec in pmap.items() if sid not in removed}
 
     # 教师端独占写入的键可用 _replaceKeys 声明“整体替换”，防止旧镜像回写覆盖；
     # 学生端只写 checkinRecords（按学号合并，时间新者胜），绝不覆盖教师的状态开关。
@@ -1325,8 +1410,16 @@ def merge_db(cur, inc):
             continue
         m = {str(x.get("id")): x for x in (cur.get(key) or []) if x.get("id")}
         for x in (inc.get(key) or []):
-            if x.get("id"):
-                m[str(x["id"])] = x
+            if not x.get("id"):
+                continue
+            oid = str(x["id"])
+            old = m.get(oid)
+            # works：带 updatedAt 的一方更新才允许覆盖，避免陈旧镜像把评分/批阅冲掉
+            if key == "works" and old is not None:
+                ou, iu = int(old.get("updatedAt") or 0), int(x.get("updatedAt") or 0)
+                if ou and iu <= ou:
+                    continue
+            m[oid] = x
         out[key] = list(m.values())
 
     # —— 课堂应用数据（签到 / 随机点名 / OPC 项目展）——
@@ -1435,6 +1528,27 @@ def merge_db(cur, inc):
         cmerged = [v for k, v in cmap.items() if k]
         cmerged.sort(key=lambda x: int(x.get("updatedAt") or x.get("time") or 0))
         out["chatLog"] = cmerged[-300:]
+
+    # —— 教师公告（按 id 合并，updatedAt 新者胜；教师端声明整体替换以支持删除）——
+    if "notices" in replace_keys:
+        out["notices"] = inc.get("notices") or []
+    else:
+        nmap = {}
+        for n in (cur.get("notices") or []):
+            if isinstance(n, dict):
+                nmap[str(n.get("id") or "")] = n
+        for n in (inc.get("notices") or []):
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("id") or "")
+            if not nid:
+                continue
+            old = nmap.get(nid)
+            if not old or int(n.get("updatedAt") or n.get("time") or 0) >= int(old.get("updatedAt") or old.get("time") or 0):
+                nmap[nid] = n
+        nmerged = [v for k, v in nmap.items() if k]
+        nmerged.sort(key=lambda x: (0 if x.get("pinned") else 1, -int(x.get("time") or 0)))
+        out["notices"] = nmerged[:100]
 
     # —— 3-2-1 课堂小结 ——
     # 状态与历史归教师端（_replaceKeys 声明整体替换）；学生提交按学号合并，时间新者胜。
@@ -1692,8 +1806,27 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ai/status":
             cfg = load_ai_config()
             if cfg:
-                return self._json({"ok": True, "configured": True, "model": cfg["model"]})
+                return self._json({"ok": True, "configured": True, "model": cfg["model"],
+                                   "baseUrl": cfg.get("baseUrl") or ""})
             return self._json({"ok": True, "configured": False})
+        if path == "/api/ai/config":
+            # 教师端读取当前配置（key 打码；?reveal=1 且教师登录时返回明文，供「显示明文」按钮用）
+            sess = get_session(self.headers.get("X-Auth-Token"))
+            if not sess or sess.get("role") != "teacher":
+                return self._json({"ok": False, "code": "auth", "msg": "需要教师登录"}, 401)
+            cfg = load_ai_config()
+            key = (cfg or {}).get("apiKey") or ""
+            masked = (key[:6] + "****" + key[-4:]) if len(key) > 12 else ("已配置" if key else "")
+            qs = parse_qs(urlparse(self.path).query)
+            reveal = str((qs.get("reveal") or [""])[0]).lower() in ("1", "true", "yes")
+            out = {"ok": True, "configured": bool(cfg), "masked": masked,
+                   "keyHint": masked,
+                   "baseUrl": (cfg or {}).get("baseUrl") or "",
+                   "model": (cfg or {}).get("model") or "",
+                   "file": AI_CONFIG_FILE_DATA if os.path.exists(AI_CONFIG_FILE_DATA) else AI_CONFIG_FILE}
+            if reveal:
+                out["apiKey"] = key
+            return self._json(out)
         if path == "/api/voice/status":
             v = load_voice()
             cfg = load_ai_config()
@@ -1854,6 +1987,37 @@ class Handler(BaseHTTPRequestHandler):
                 db.setdefault("meta", {})["classCode"] = code
                 write_state(db)
             return self._json({"ok": True, "code": code})
+        if path == "/api/ai/config":
+            # 教师端把大模型配置写进 ai_config.json（优先写持久目录），部署后无需改代码
+            sess = get_session(self.headers.get("X-Auth-Token"))
+            if not sess or sess.get("role") != "teacher":
+                return self._json({"ok": False, "code": "auth", "msg": "请先以教师身份登录"}, 401)
+            body = self._body_json()
+            key = str(body.get("apiKey") or "").strip()
+            base = str(body.get("baseUrl") or "").strip().rstrip("/")
+            model = str(body.get("model") or "").strip() or "glm-4-flash"
+            if not key:
+                return self._json({"ok": False, "msg": "请填写 API Key"}, 400)
+            if len(key) < 16:
+                return self._json({"ok": False, "msg": "API Key 看起来不完整"}, 400)
+            cfg = {"enabled": True, "baseUrl": base or "https://open.bigmodel.cn/api/paas/v4",
+                   "apiKey": key, "model": model, "temperature": 0.7}
+            target = AI_CONFIG_FILE_DATA
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                tmp = target + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, target)
+            except Exception:
+                try:
+                    with open(AI_CONFIG_FILE, "w", encoding="utf-8") as f:
+                        json.dump(cfg, f, ensure_ascii=False, indent=2)
+                    target = AI_CONFIG_FILE
+                except Exception as e2:
+                    return self._json({"ok": False, "msg": "写入配置失败：%s" % e2}, 500)
+            return self._json({"ok": True, "file": target, "model": model,
+                               "baseUrl": cfg["baseUrl"], "configured": True})
         if path == "/api/admin/restore":
             """整包恢复：请求体直接是 /api/admin/export 导出的 zip（不再套 JSON/base64）。"""
             sess = get_session(self.headers.get("X-Auth-Token"))
@@ -1910,6 +2074,21 @@ class Handler(BaseHTTPRequestHandler):
                     # 需要对比服务端现值，才能判断“已通过的小组只是改了进度”
                     state = student_scoped(state, sess.get("sid"), current)
                 final = state if (mode == "replace" or current is None) else merge_db(current, state)
+                # 名单锁定：服务端名单为准，陈旧镜像推上来的学生一律不并入（防止删掉的学生复活）
+                if bool(((current or {}).get("meta") or {}).get("rosterLock")):
+                    keep_sids = {str(s.get("sid")) for s in ((current or {}).get("students") or []) if s.get("sid")}
+                    final["students"] = list((current or {}).get("students") or [])
+                    final["progress"] = {k: v for k, v in (final.get("progress") or {}).items()
+                                         if str(k) in keep_sids}
+                    final.setdefault("meta", {})["rosterLock"] = True
+                _rm = set(str(x) for x in ((final.get("meta") or {}).get("removedStudents")
+                                           or (current.get("meta") or {}).get("removedStudents") or []))
+                if _rm:
+                    final["students"] = [s for s in (final.get("students") or [])
+                                         if str(s.get("sid")) not in _rm]
+                    final["progress"] = {k: v for k, v in (final.get("progress") or {}).items()
+                                         if str(k) not in _rm}
+                    final.setdefault("meta", {})["removedStudents"] = sorted(_rm)
                 if not isinstance(final.get("meta"), dict):
                     final["meta"] = {}
                 final["meta"].pop("teacherPass", None)     # 明文口令绝不落库
@@ -2174,6 +2353,69 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self._json({"ok": False, "code": "network_error",
                                    "msg": "无法连接 AI 服务，请检查网络与 baseUrl 配置"})
+        if path == "/api/opc/review":
+            """OPC 小组的总结性 AI 点评：真调大模型，结果写回 data.db 的 opc[i].aiReview"""
+            tok = self.headers.get("X-Auth-Token") or ""
+            sess = get_session(tok)
+            if not sess:
+                return self._json({"ok": False, "code": "auth", "msg": "登录已过期，请刷新页面重新登录"}, 401)
+            if not ai_allowed("opc:" + (tok or self._client_ip())):
+                return self._json({"ok": False, "code": "rate_limited",
+                                   "msg": "AI 调用有点频繁，请等一分钟再试"}, 429)
+            cfg = load_ai_config()
+            if not cfg:
+                return self._json({"ok": False, "code": "not_configured",
+                                   "msg": "未接入大模型：请在老师电脑项目目录 ai_config.json 中配置"})
+            body = self._body_json()
+            gid = str(body.get("id") or "").strip()[:40]
+            if not gid:
+                return self._json({"ok": False, "code": "bad_request", "msg": "缺少小组 id"})
+            st = read_state() or {}
+            target = None
+            for gg in (st.get("opc") or []):
+                if isinstance(gg, dict) and str(gg.get("id")) == gid:
+                    target = gg
+                    break
+            if target is None:
+                return self._json({"ok": False, "code": "not_found", "msg": "找不到这个小组"}, 404)
+            if sess.get("role") != "teacher":
+                mine = set(str(m.get("sid")) for m in (target.get("members") or []))
+                if str(sess.get("sid")) not in mine:
+                    return self._json({"ok": False, "code": "forbidden", "msg": "只能点评自己参与的小组"}, 403)
+            prompt = _opc_prompt(target, body.get("local") or {})
+            ok, content, code = ai_call_once(cfg, OPC_SYSTEM, prompt, timeout=90, max_tokens=900)
+            if not ok:
+                return self._json({"ok": False, "code": code or "upstream_error",
+                                   "msg": "点评生成失败：" + str(content or "")[:200]})
+            obj = _pick_json(content) or {}
+            review = str(obj.get("review") or content or "").strip()
+            review = _tidy_text(review)[:1600]
+            # 太短就追一次：把初稿丢回去让它扩写到 250 字左右
+            if 0 < len(review) < 150:
+                more = (prompt + "\n\n你刚才给出的初稿是：\n" + review +
+                        "\n\n这段只有 " + str(len(review)) + " 字，太短了。请重写成 250–300 字的连贯段落："
+                        "把「现在最大的问题」「这个选题为什么值得做」「下周就能做的一件具体动作」都讲透，"
+                        "仍然不分点、不列清单，只输出 {\"review\":\"…\"}。")
+                ok2, content2, _c2 = ai_call_once(cfg, OPC_SYSTEM, more, timeout=90, max_tokens=900)
+                if ok2:
+                    obj2 = _pick_json(content2) or {}
+                    r2 = _tidy_text(str(obj2.get("review") or content2 or "").strip())[:1600]
+                    if len(r2) > len(review):
+                        review = r2
+            if len(review) < 60:
+                return self._json({"ok": False, "code": "short_review",
+                                   "msg": "这次生成的内容太短，请再点一次"})
+            rec = {"text": review, "model": str(cfg.get("model") or ""), "time": int(time.time() * 1000)}
+            with _db_lock:
+                st2 = read_state() or {}
+                for gg in (st2.get("opc") or []):
+                    if isinstance(gg, dict) and str(gg.get("id")) == gid:
+                        gg["aiReview"] = rec
+                        gg["updatedAt"] = rec["time"]
+                        break
+                write_state(st2)
+            return self._json({"ok": True, "review": review, "time": rec["time"], "model": rec["model"]})
+
         if path == "/api/listen":
             """讲解点评：先落库再后台跑 AI，结果写回 data.db，前端轮询取走。
             好处是连接断了/页面刷新了也不丢，多人同时讲也不会把 HTTP 超时耗光。"""
