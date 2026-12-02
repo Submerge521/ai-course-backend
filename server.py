@@ -308,7 +308,11 @@ def student_view(db, sid):
     if my_opc:
         out["opc"] = my_opc
     i32s = db.get("inter321State") if isinstance(db.get("inter321State"), dict) else {}
-    out["inter321State"] = {"round": int(i32s.get("round") or 0)}
+    out["inter321State"] = {
+        "round": int(i32s.get("round") or 0),
+        "active": bool(i32s.get("active")),
+        "openedAt": int(i32s.get("openedAt") or 0),
+    }
     if isinstance(db.get("workGradeCfg"), dict):
         out["workGradeCfg"] = db["workGradeCfg"]
 
@@ -340,24 +344,59 @@ def ensure_class_code(db):
     return code
 
 
-_LOGIN_HITS = {}
+_LOGIN_IP_FAILS = {}
+_LOGIN_SID_FAILS = {}
 _LOGIN_LOCK = threading.Lock()
+# 只统计“失败”的尝试：一个教室几十台手机常常共用一个出口 IP（学校 WiFi / 运营商 CGNAT），
+# 旧实现把成功登录也计数，第 13 个学生就被 429 挡住，表现为“登录闪退、用不了”。
+LOGIN_IP_LIMIT = 40        # 同一出口 IP 每分钟最多 40 次失败
+LOGIN_SID_LIMIT = 8        # 同一学号 5 分钟内最多 8 次失败（防单点爆破口令）
+LOGIN_TEACHER_LIMIT = 12   # 教师口令：同一 IP 每分钟最多 12 次失败
 
 
-def login_allowed(ip):
-    """同一 IP 一分钟最多 12 次登录尝试，压制口令爆破。"""
+def _fail_list(bucket, key, now_t, win):
+    arr = [t for t in (bucket.get(key) or []) if now_t - t < win]
+    if arr:
+        bucket[key] = arr
+    else:
+        bucket.pop(key, None)
+    return arr
+
+
+def login_blocked(key, sid=None, ip_limit=None):
+    """返回 (是否拦截, 范围, 还需等待秒数)。key 一般传 "s:"+ip / "t:"+ip。"""
+    ip_limit = ip_limit or LOGIN_IP_LIMIT
     now_t = time.time()
     with _LOGIN_LOCK:
-        arr = [t for t in (_LOGIN_HITS.get(ip) or []) if now_t - t < 60]
-        if len(arr) >= 12:
-            _LOGIN_HITS[ip] = arr
-            return False
-        arr.append(now_t)
-        _LOGIN_HITS[ip] = arr
-        if len(_LOGIN_HITS) > 500:
-            for k in [k for k, v in _LOGIN_HITS.items() if not v or now_t - v[-1] > 300]:
-                _LOGIN_HITS.pop(k, None)
-        return True
+        arr = _fail_list(_LOGIN_IP_FAILS, key, now_t, 60)
+        if len(arr) >= ip_limit:
+            return True, "ip", max(1, int(60 - (now_t - arr[0])) + 1)
+        if sid:
+            arr2 = _fail_list(_LOGIN_SID_FAILS, str(sid), now_t, 300)
+            if len(arr2) >= LOGIN_SID_LIMIT:
+                return True, "sid", max(1, int(300 - (now_t - arr2[0])) + 1)
+    return False, "", 0
+
+
+def login_fail(key, sid=None):
+    now_t = time.time()
+    with _LOGIN_LOCK:
+        _LOGIN_IP_FAILS.setdefault(key, []).append(now_t)
+        if sid:
+            _LOGIN_SID_FAILS.setdefault(str(sid), []).append(now_t)
+        if len(_LOGIN_IP_FAILS) > 2000:
+            for k in [k for k, v in _LOGIN_IP_FAILS.items() if not v or now_t - v[-1] > 300]:
+                _LOGIN_IP_FAILS.pop(k, None)
+        if len(_LOGIN_SID_FAILS) > 2000:
+            for k in [k for k, v in _LOGIN_SID_FAILS.items() if not v or now_t - v[-1] > 1800]:
+                _LOGIN_SID_FAILS.pop(k, None)
+
+
+def login_ok(key, sid=None):
+    """成功登录：清掉该学号的失败计数；同 IP 的失败记录保留，继续压制爆破。"""
+    with _LOGIN_LOCK:
+        if sid:
+            _LOGIN_SID_FAILS.pop(str(sid), None)
 
 
 # ================= AI 调用限流 =================
@@ -2189,6 +2228,12 @@ class Handler(BaseHTTPRequestHandler):
             """教师登录：口令只以 PBKDF2 哈希存库，校验在服务端完成"""
             body = self._body_json()
             pw = str(body.get("pass") or "")
+            tip = self._client_ip()
+            tkey = "t:" + tip
+            blocked, _scope, wait = login_blocked(tkey, None, LOGIN_TEACHER_LIMIT)
+            if blocked:
+                return self._json({"ok": False, "code": "rate_limited", "retry_after": wait,
+                                   "msg": "教师口令尝试过于频繁，请等 %d 秒再试" % wait}, 429)
             with _db_lock:
                 db = read_state() or {}
                 meta = db.get("meta") if isinstance(db.get("meta"), dict) else {}
@@ -2201,6 +2246,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok = hmac.compare_digest(str(pw), DEFAULT_TEACHER_PASS)
                 if not ok:
+                    login_fail(tkey)
                     time.sleep(0.4)           # 轻微延时，压制暴力尝试
                     return self._json({"ok": False, "msg": "教师口令错误"}, 403)
                 if plain or not stored:
@@ -2208,6 +2254,7 @@ class Handler(BaseHTTPRequestHandler):
                     db["meta"]["teacherPassHash"] = hash_pass(pw)
                     db["meta"].pop("teacherPass", None)
                     write_state(db)
+            login_ok(tkey)
             tok = new_session("teacher")
             return self._json({"ok": True, "token": tok, "role": "teacher", "ttl": SESSION_TTL})
         if path == "/api/student/login":
@@ -2218,19 +2265,24 @@ class Handler(BaseHTTPRequestHandler):
             if not sid:
                 return self._json({"ok": False, "msg": "缺少学号"}, 400)
             ip = self._client_ip()
-            if not login_allowed(ip):
-                return self._json({"ok": False, "code": "rate_limited",
-                                   "msg": "登录尝试过于频繁，请等 1 分钟再试"}, 429)
+            blocked, scope, wait = login_blocked(ip, sid)
+            if blocked:
+                where = "本网络" if scope == "ip" else "该学号"
+                return self._json({"ok": False, "code": "rate_limited", "retry_after": wait,
+                                   "msg": "登录尝试过于频繁（%s），请等 %d 秒再试" % (where, wait)}, 429)
             db = read_state() or {}
             meta = db.get("meta") if isinstance(db.get("meta"), dict) else {}
             want = str(meta.get("classCode") or "").strip()
             if want and code.lower() != want.lower():
+                login_fail(ip, sid)
                 time.sleep(0.3)
                 return self._json({"ok": False, "code": "class_code",
                                    "msg": "课堂口令不对，请向老师确认（在黑板上或教师端首页）"}, 403)
             hit = [s for s in (db.get("students") or []) if str(s.get("sid")) == sid]
             if not hit:
+                login_fail(ip, sid)
                 return self._json({"ok": False, "msg": "名单中没有该学号，请让老师先导入名单"}, 403)
+            login_ok(ip, sid)
             tok = new_session("student", sid)
             return self._json({"ok": True, "token": tok, "role": "student",
                                "sid": sid, "name": hit[0].get("name") or "", "ttl": SESSION_TTL})
